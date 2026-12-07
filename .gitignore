@@ -11,11 +11,15 @@
 !docs/
 !docs/INSTALLATION.md
 !docs/PROTOCOL.md
+!docs/FOLLOW-YAMBMS.md
 !examples/
 !examples/home-assistant/
 !examples/home-assistant/eltek-shelf-package.yaml
 !examples/home-assistant/eltek-shelf-automations.yaml
 !examples/home-assistant/lovelace-eltek-shelf.yaml
+!examples/home-assistant/eltek-shelf-runtime-automations.yaml
+!examples/yambms/
+!examples/yambms/packet-transport-sender.yaml
 !evidence/
 !evidence/README.md
 !evidence/automatic-rotation-live-history.md

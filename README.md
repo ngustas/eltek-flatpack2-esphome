@@ -9,7 +9,8 @@ This release covers two distinct uses:
 
 - **ESPHome / Home Assistant:** discovery, login, telemetry, shelf-wide voltage
   and current control, capability-aware current allocation, fault decoding,
-  efficiency parking, redundancy, and make-before-break duty rotation.
+  efficiency parking, redundancy, and make-before-break duty rotation, plus an
+  optional local charge loop that follows a YamBMS battery-management node.
 - **Other controllers:** a wire-level description of the observed 125 kbit/s
   extended-ID protocol, including discovery, enumeration, broadcast setpoints,
   parking, acknowledgements, telemetry, and fail-safe timing.
@@ -31,14 +32,17 @@ This release covers two distinct uses:
 5. Commission in **Observe Mode** first, then enable transmission deliberately.
 
 Developers implementing a controller outside ESPHome should begin with
-[CAN protocol and shelf behavior](docs/PROTOCOL.md).
+[CAN protocol and shelf behavior](docs/PROTOCOL.md). To have the shelf charge
+from a YamBMS node's targets, read [Follow YamBMS](docs/FOLLOW-YAMBMS.md).
 
 ## Repository contents
 
 | Path | Purpose |
 |---|---|
 | `esphome/m5stack-eltek-shelf.yaml` | Current four-slot ESPHome controller |
-| `examples/home-assistant/` | Optional generic helpers, automations, and Lovelace card |
+| `examples/home-assistant/` | Optional generic helpers, automations, runtime ledger, and Lovelace card |
+| `examples/yambms/` | Sender block for a YamBMS node feeding Follow YamBMS |
+| `docs/FOLLOW-YAMBMS.md` | The local charge loop, high-cell brake, and per-rectifier offset correction |
 | `docs/INSTALLATION.md` | Hardware, wiring, deployment, operation, safety, and troubleshooting |
 | `docs/PROTOCOL.md` | Observed CAN behavior, inference boundaries, and tested differences |
 | `evidence/` | Anonymized three-rectifier telemetry and concise capture summaries |
@@ -77,14 +81,15 @@ Verified results include:
   reboots predate the current Home Assistant runtime ledger. High-load capacity
   also remains untested.
 - During make-before-break walk-in, the broadcast-only setpoint can temporarily
-  allow aggregate output above the requested shelf limit.
+  allow aggregate output above the requested shelf limit. It is bounded by the
+  `shelf_aggregate_max` substitution.
 - A parked rectifier still communicates; `Online` is not the same as carrying.
 - The 2019 unit parked correctly but did not return the `AC00` acknowledgement
   seen from both older units. A missing acknowledgement is not proof of failure.
 - Runtime totals can be injected into the controller for rotation ordering;
   persistence and serial-to-record accounting belong in Home Assistant because
-  the rectifiers do not report lifetime runtime. The included package is a
-  helper scaffold, not a complete runtime-accounting automation.
+  the rectifiers do not report lifetime runtime. The example runtime-ledger
+  automations do the serial-to-record accounting.
 - Diagnostic sniff/probe controls remain in the YAML for commissioning and
   reverse engineering. Keep them disabled in normal operation.
 - The controller cannot express the Smartpack's `FF FF` “no current limit” mode.

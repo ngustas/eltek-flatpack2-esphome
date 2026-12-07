@@ -1,0 +1,124 @@
+# Serial-bound runtime ledger for duty rotation. Requires the runtime helpers in
+# eltek-shelf-package.yaml. Add these list items to automations.yaml.
+#
+# - Accumulate (every minute): adds 1/60 h to the record holding each running,
+#   unparked rectifier's serial, claiming a free record for a new serial.
+#   Records are keyed by SERIAL, never slot: slots follow discovery order and
+#   move between physical units, e.g. after a controller reboot.
+# - Push (every 5 min, at HA start and on any serial change): writes each
+#   slot's total into the controller's "Rectifier N Runtime Hours" so rotation
+#   ranks by real usage. The controller's own counters reset on every reflash.
+#
+# `records` must equal the number of input_number/input_text pairs (4 in the
+# example package). Records are never released, so every rectifier the shelf
+# has ever seen keeps one; add pairs and raise `records` in BOTH automations if
+# you swap units often. Turn on Runtime Edit Unlock to pause accumulation while
+# hand-editing totals.
+#
+# Entity IDs assume the default device name m5stack-eltek-shelf.
+
+- id: eltek_shelf_runtime_accumulate
+  alias: Eltek Shelf Runtime Accumulate
+  description: Add one minute of runtime to the record holding each running rectifier's serial, claiming
+    a free record for a serial never seen before. The serial binds hours to a physical rectifier, so a
+    unit keeps its own total across slot changes, controller reflashes, and being pulled and reinstalled.
+    Paused while Runtime Edit Unlock is on.
+  mode: single
+  max_exceeded: silent
+  variables:
+    records: 4
+    slots: 4
+  triggers:
+  - platform: time_pattern
+    minutes: /1
+  conditions:
+  - condition: state
+    entity_id: input_boolean.eltek_shelf_runtime_edit_unlock
+    state: 'off'
+  actions:
+  - repeat:
+      count: '{{ slots }}'
+      sequence:
+      - variables:
+          serial: '{{ states(''sensor.m5stack_eltek_shelf_rectifier_'' ~ repeat.index ~ ''_serial'') |
+            string }}'
+          running: '{{ is_state(''binary_sensor.m5stack_eltek_shelf_rectifier_'' ~ repeat.index ~ ''_online'',
+            ''on'') and is_state(''binary_sensor.m5stack_eltek_shelf_rectifier_'' ~ repeat.index ~ ''_parked'',
+            ''off'') }}'
+          usable: '{{ (serial | string) not in ['''', ''unknown'', ''unavailable'', ''None'', ''Not discovered'']
+            and ''Adopted'' not in (serial | string) }}'
+          rec: '{%- set sr = serial | string -%}{%- set ns = namespace(hit=0, free=0) -%}{%- for r in
+            range(1, records + 1) -%}{%- set cur = states(''input_text.eltek_shelf_runtime_serial_'' ~
+            r) | string -%}{%- if cur == sr -%}{%- set ns.hit = r -%}{%- elif ns.free == 0 and cur in
+            ['''', ''unknown'', ''unavailable''] -%}{%- set ns.free = r -%}{%- endif -%}{%- endfor -%}{{
+            ns.hit if ns.hit > 0 else ns.free }}'
+      - choose:
+        - conditions:
+          - condition: template
+            value_template: '{{ running and usable and rec | int(0) > 0 }}'
+          sequence:
+          - action: input_text.set_value
+            target:
+              entity_id: input_text.eltek_shelf_runtime_serial_{{ rec | int(0) }}
+            data:
+              value: '{{ serial | string }}'
+          - action: input_number.set_value
+            target:
+              entity_id: input_number.eltek_shelf_runtime_hours_{{ rec | int(0) }}
+            data:
+              value: '{{ (states(''input_number.eltek_shelf_runtime_hours_'' ~ (rec | int(0))) | float(0)
+                + 1/60) | round(4) }}'
+        - conditions:
+          - condition: template
+            value_template: '{{ running and usable and rec | int(0) == 0 }}'
+          sequence:
+          - action: persistent_notification.create
+            data:
+              notification_id: eltek_shelf_runtime_ledger_full
+              title: Eltek shelf runtime ledger is full
+              message: Rectifier {{ serial | string }} has no runtime record and all {{ records }} are
+                claimed, so its hours are NOT being counted. Records are never released, so every rectifier
+                the shelf has ever seen holds one. Add more input_number/input_text pairs in configuration.yaml
+                and raise the 'records' variable in both Eltek Shelf Runtime automations to match.
+- id: eltek_shelf_runtime_push
+  alias: Eltek Shelf Runtime Push To Controller
+  description: Feed each slot's authoritative per-serial total back to the M5 so rotation parks the most-used
+    rectifier. Resolves by serial and never claims a record - only the accumulate automation does that.
+  mode: single
+  max_exceeded: silent
+  variables:
+    records: 4
+    slots: 4
+  triggers:
+  - platform: time_pattern
+    minutes: /5
+  - platform: homeassistant
+    event: start
+  - platform: state
+    entity_id:
+    - sensor.m5stack_eltek_shelf_rectifier_1_serial
+    - sensor.m5stack_eltek_shelf_rectifier_2_serial
+    - sensor.m5stack_eltek_shelf_rectifier_3_serial
+    - sensor.m5stack_eltek_shelf_rectifier_4_serial
+  actions:
+  - repeat:
+      count: '{{ slots }}'
+      sequence:
+      - variables:
+          serial: '{{ states(''sensor.m5stack_eltek_shelf_rectifier_'' ~ repeat.index ~ ''_serial'') |
+            string }}'
+          usable: '{{ (serial | string) not in ['''', ''unknown'', ''unavailable'', ''None'', ''Not discovered'']
+            and ''Adopted'' not in (serial | string) }}'
+          rec: '{%- set sr = serial | string -%}{%- set ns = namespace(hit=0) -%}{%- for r in range(1,
+            records + 1) -%}{%- if states(''input_text.eltek_shelf_runtime_serial_'' ~ r) | string ==
+            sr -%}{%- set ns.hit = r -%}{%- endif -%}{%- endfor -%}{{ ns.hit }}'
+      - if:
+        - condition: template
+          value_template: '{{ usable and rec | int(0) > 0 }}'
+        then:
+        - action: number.set_value
+          target:
+            entity_id: number.m5stack_eltek_shelf_rectifier_{{ repeat.index }}_runtime_hours
+          data:
+            value: '{{ states(''input_number.eltek_shelf_runtime_hours_'' ~ (rec | int(0))) | float(0)
+              | round(2) }}'

@@ -1,0 +1,33 @@
+# Add to the YamBMS node's ESPHome config to feed the shelf controller's
+# "Follow YamBMS" mode. Merge with any existing udp:/packet_transport: blocks.
+#
+# - The sensor IDs are the ones YamBMS creates for its first battery
+#   (yambms_id yambms1). Check your compiled YamBMS config if yours differ, and
+#   change the matching remote_id values in m5stack-eltek-shelf.yaml too.
+# - `yambms_link_key` must be identical in both devices' secrets.yaml. Generate
+#   it like the API key (32 random bytes, base64).
+# - On the shelf controller, set the `yambms_provider` substitution to this
+#   node's ESPHome `name:`.
+# - Broadcast UDP has to reach the shelf controller: keep both devices on the
+#   same subnet/VLAN, with client isolation off for that pair.
+# - The shelf HOLDs its setpoints after 5 s without a packet and drops to its
+#   float fallback after 60 s, so 1 s is a comfortable update interval.
+
+udp:
+  - id: shelf_link_udp
+
+packet_transport:
+  - platform: udp
+    udp_id: shelf_link_udp
+    update_interval: 1s
+    encryption:
+      key: !secret yambms_link_key
+    rolling_code_enable: true
+    sensors:
+      - yambmsyambms1_requested_charge_voltage
+      - yambmsyambms1_requested_charge_current
+      - yambmsyambms1_current
+      - yambmsyambms1_max_cell_voltage
+      - yambmsyambms1_total_voltage
+    binary_sensors:
+      - yambmsyambms1_charging_allowed

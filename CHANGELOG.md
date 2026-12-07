@@ -1,5 +1,43 @@
 # Changelog
 
+## v0.2.0 — 2026-12-06
+
+Two months of production use on a four-unit shelf charging a 48 V LiFePO4 bank.
+
+### Added
+
+- **Follow YamBMS** (switch, default off): the controller receives CVL, CCL,
+  battery current, max cell and charging-allowed from a YamBMS node over
+  encrypted UDP `packet_transport`, and runs the charge loop itself every 2 s.
+  It includes a soft/hard high-cell brake, a brake voltage trim that walks the
+  setpoint down while a cell is high, HOLD after 5 s without data, and a float
+  fallback after 60 s. See `docs/FOLLOW-YAMBMS.md`.
+- **Per-rectifier voltage offset correction** (`rect_v_offsets`, switch default
+  on): lowers the broadcast by the smallest offset among running units, with
+  `Rectifier Broadcast Voltage` and per-slot offset sensors.
+- **`shelf_aggregate_max`** (60 A): hard ceiling on the total commanded shelf
+  current, including units still walking in. Four units returning together after
+  a grid outage had briefly reached 113 A.
+- **HA-loss watchdog** for manual mode: with no API client for 300 s, it lowers
+  (never raises) the setpoints to a float figure.
+- `Follow Schedule Cap` input for time-of-use automations.
+- Example runtime-ledger automations (accumulate and push), and a YamBMS sender
+  block.
+
+### Changed
+
+- `secrets.yaml` now needs `yambms_link_key`.
+- Known limitation removed: the make-before-break overlap is now bounded by
+  `shelf_aggregate_max`.
+
+### Known limitations
+
+- The aggregate cap and the signed link-age fix have not yet been exercised by a
+  second real grid outage.
+- The brake voltage trim has not yet been observed through a natural
+  absorption → float transition.
+- Bench probe/sniffer controls are still present.
+
 ## v0.1.1 — 2026-09-30
 
 Evidence-only patch release; controller behavior is unchanged.

@@ -101,8 +101,10 @@ lower than requested.
 
 The output command is broadcast-only. During a planned wake/rotation, incumbents
 keep their prior share until the incoming rectifier has settled. This protects
-bus continuity but temporarily increases the aggregate ceiling. Use an upstream
-BMS/charger interlock if a hard no-overshoot current boundary is mandatory.
+bus continuity but temporarily increases the aggregate ceiling. The total
+command is always capped at `shelf_aggregate_max`; size it to your AC feed. Use an
+upstream BMS/charger interlock if a hard no-overshoot current boundary is
+mandatory.
 
 ### Efficiency, redundancy, and rotation
 
@@ -118,6 +120,13 @@ time; about 11–14 seconds was seen, while the test configuration used 60 secon
 
 Runtime ranking is serial-bound in the optional Home Assistant helpers. The
 rectifiers do not publish lifetime runtime.
+
+### Follow YamBMS and offset correction
+
+The optional local charge loop, its high-cell brake, link-loss fallbacks and the
+per-rectifier voltage offset table are described in
+[Follow YamBMS](FOLLOW-YAMBMS.md). The build needs a `yambms_link_key` secret even
+if the mode is never switched on.
 
 ### State and faults
 
@@ -143,18 +152,21 @@ parked status. Important controls include:
 - Shuffle Time Hours, Transition Time Minutes, Park Voltage, and Shuffle Now
 - Observe Mode, CAN Sniffer Enabled, and TX Log Enabled
 - Default Voltage plus the explicit EEPROM-write button
+- Follow YamBMS and its `Follow ...` settings
+- Rectifier Offset Correction
 
 Home Assistant generates entity IDs from the device and entity names. The sample
 package and dashboard use the default `m5stack_eltek_shelf` prefix; edit them if
 your registry retained older or customized IDs.
 
 Copy `examples/home-assistant/eltek-shelf-package.yaml` into your packages
-directory if you want typed controls and a four-record scaffold for serial-bound
-runtime totals. The released package does not accumulate or push those totals:
-that mapping is installation-specific and must only increment a record while its
-matching serial is online and not parked. Add more record pairs if rectifiers may
-move through the shelf over time. Copy the six control-automation blocks into
-`automations.yaml`, then paste the Lovelace example as a manual card. These
+directory if you want typed controls and four records for serial-bound runtime
+totals. `eltek-shelf-runtime-automations.yaml` fills those records (only while the
+matching serial is online and not parked) and pushes each slot's total back to the
+controller for rotation ordering. Add more record pairs, and raise `records` in
+both automations, if rectifiers may move through the shelf over time. Copy the six
+control-automation blocks into `automations.yaml`, then paste the Lovelace
+example as a manual card. These
 examples are optional; the controller continues maintaining the shelf if Home
 Assistant is unavailable.
 
@@ -175,7 +187,13 @@ Assistant is unavailable.
 - **Rotation never completes:** increase the overlap and verify the incoming unit
   exits walk-in and carries current before the readiness timeout.
 - **Unexpected high aggregate current during wake:** this is the documented
-  broadcast-setpoint overlap. Disable efficiency management if unacceptable.
+  broadcast-setpoint overlap, bounded by `shelf_aggregate_max`. Lower that, or
+  disable efficiency management, if it is unacceptable.
+- **Follow Status says HOLD or FALLBACK:** no recent packet from YamBMS. Check
+  `Follow Link Age`, the shared key, `yambms_provider`, and that UDP broadcast
+  reaches the controller.
+- **Bus a little above the setpoint:** individual units regulate high. Measure
+  them and fill in `rect_v_offsets`.
 - **Voltage jumps after controller loss:** the rectifier reverted to its EEPROM
   default. Verify and deliberately program a battery-safe fallback.
 

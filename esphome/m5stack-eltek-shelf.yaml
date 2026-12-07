@@ -21,8 +21,11 @@
 #   full share until the newcomer can take its portion.
 # - During that make-before-break interval the setpoint is still broadcast to
 #   every logged-in unit, so the aggregate current ceiling can temporarily be
-#   above the requested shelf limit. This deliberately prioritizes bus
-#   continuity over a hard current ceiling while a rectifier walks in.
+#   above the requested shelf limit, but never above shelf_aggregate_max.
+#   This prioritizes bus continuity while a rectifier walks in.
+# - Optional "Follow YamBMS" mode: the controller takes charge voltage and
+#   current targets from a YamBMS node over encrypted UDP and runs the charge
+#   loop itself, with a high-cell brake and link-loss fallbacks. Off by default.
 # - Sets output with the broadcast frame 0x05FF4004, the only set-output ID the
 #   rectifiers honour. Every logged-in unit therefore receives the same share.
 #   Per-unit set commands do not exist; login membership is the per-unit lever.
@@ -57,6 +60,72 @@ substitutions:
   # TOTAL shelf current, divided across active rectifiers - NOT per unit.
   # 15 A here is 7.5 A each with two rectifiers, 5 A each with three.
   shelf_current: '15.0'
+  # HARD ceiling on the TOTAL current the shelf may be commanded, whatever the
+  # number of units online. The allocator broadcasts one per-unit share to every
+  # logged-in rectifier, including ones still walking in, so without this the
+  # aggregate can briefly be share x units (113 A was seen in testing when four
+  # units came back together after a grid outage). Size it to your AC feed:
+  # for example 60 A x 55 V is about 14.3 A AC at 230 V, inside a 20 A
+  # circuit's 16 A continuous rating.
+  shelf_aggregate_max: '60.0'
+  # HA-loss watchdog. Home Assistant normally drives the setpoints (the YamBMS
+  # follower automation can hold absorption voltage). If the API has had no
+  # client for ha_lost_after_s, the controller lowers - never raises - its
+  # voltage to ha_lost_voltage (the YamBMS float figure) and its total current
+  # to ha_lost_current, once per outage. HA re-asserts the setpoints when it
+  # returns. Long enough to ride out an ordinary HA restart.
+  # PACK VALUE: a safe float figure for your pack (also the Follow fallback).
+  ha_lost_voltage: '53.6'
+  ha_lost_current: '10.0'
+  ha_lost_after_s: '300'
+  # Follow YamBMS (local charge loop). YamBMS sends its requested charge
+  # voltage/current, battery current, max cell (any pack) and charging-allowed
+  # over encrypted UDP (packet_transport). Every 2 s the shelf voltage is set to
+  # the requested voltage (clamped follow_v_min..follow_v_max) and the shelf
+  # current limit is moved so the BATTERY gets the requested current while the
+  # shelf also carries the loads. High-cell brake thresholds and caps are the
+  # "Follow ..." numbers. No packet for follow_link_timeout_s: float voltage
+  # (ha_lost_voltage) at <= follow_fallback_current.
+  # Requires the sender block in examples/yambms/packet-transport-sender.yaml on
+  # the YamBMS node, and the same yambms_link_key secret on both devices.
+  # yambms_provider = the YamBMS node's ESPHome `name:`.
+  yambms_provider: 'yambms'
+  follow_link_timeout_s: '60'
+  # Battery current must be fresh to close the loop: after follow_hold_s
+  # without a packet the setpoints are HELD (not steered on stale data) until
+  # the link timeout above switches to the float fallback.
+  follow_hold_s: '5'
+  follow_fallback_current: '10.0'
+  # PACK VALUES: clamp for the voltage requested by YamBMS.
+  follow_v_min: '51.2'
+  follow_v_max: '55.2'
+  follow_gain: '0.4'
+  # When the battery is more than follow_overshoot_a ABOVE its target (for
+  # example an inverter-charger ramping in on top of the shelf), close the gap
+  # with follow_gain_down instead, so the overshoot lasts one or two cycles.
+  follow_overshoot_a: '8.0'
+  follow_gain_down: '0.8'
+  # High-cell voltage trim, V per 2 s cycle: down while max cell >= Follow Brake
+  # Soft (0.6 V/min) or >= Hard (3 V/min), back up once <= Release (0.3 V/min).
+  follow_trim_down: '0.02f'
+  follow_trim_down_hard: '0.1f'
+  follow_trim_up: '0.01f'
+
+  # Per-rectifier output offset, V the unit runs ABOVE the broadcast setpoint
+  # (own meter and bus agree). The setpoint is one broadcast, so the offset is
+  # corrected there: the broadcast is lowered by the SMALLEST offset among the
+  # running units. With two or more sharing, the bus settles at the lowest
+  # unit's real voltage (tested 2026-11-12), so a pair with an accurate unit
+  # needs no correction. Serial = the 12-digit "Rectifier N Serial" text.
+  # Keep at least one entry; clamped to +/-0.5 V. Toggle: "Rectifier Offset
+  # Correction" switch.
+  # How to measure: run each unit alone at a fixed setpoint under a steady
+  # load, read the battery voltage with an independent meter, fit it against
+  # unit current (cable drop) and extrapolate to 0 A. Tested units were
+  # +0.10 to +0.20 V high. The placeholder below matches no real serial, so
+  # nothing is corrected until you add your own entries, e.g.
+  #   '{"123456789012", 0.20f}, {"210987654321", 0.10f}'
+  rect_v_offsets: '{"000000000000", 0.0f}'
 
   tx_pin: '22'
   rx_pin: '19'
@@ -118,6 +187,19 @@ logger:
   baud_rate: 0
   level: INFO
 
+# Receives the charge targets from YamBMS (see follow_* substitutions).
+udp:
+  - id: yambms_link_udp
+
+packet_transport:
+  - platform: udp
+    id: yambms_link
+    udp_id: yambms_link_udp
+    providers:
+      - name: ${yambms_provider}
+        encryption:
+          key: !secret yambms_link_key
+
 api:
   # This controller must keep maintaining rectifier logins if Home Assistant
   # is offline. Network recovery must not reboot the power-control loop.
@@ -135,6 +217,44 @@ wifi:
   reboot_timeout: 0s
 
 globals:
+  # Follow YamBMS state.
+  - id: yb_last_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: follow_brake
+    type: int
+    restore_value: no
+    initial_value: '0'
+  # Brake voltage trim (V, <= 0) added to CVL; see the follow loop.
+  - id: follow_vtrim
+    type: float
+    restore_value: no
+    initial_value: '0.0'
+  # Per-serial offset correction currently subtracted from the broadcast (V).
+  - id: rect_voff_applied
+    type: float
+    restore_value: no
+    initial_value: '0.0'
+  # Configured offset for the serial in each slot (0 if none/unknown).
+  - id: rect_voff_slot
+    type: float[4]
+    restore_value: no
+    initial_value: '{0.0f, 0.0f, 0.0f, 0.0f}'
+  # Voltage actually broadcast to the rectifiers (after the correction).
+  - id: rect_tx_volts
+    type: float
+    restore_value: no
+    initial_value: 'NAN'
+  # HA-loss watchdog state (see ha_lost_* substitutions).
+  - id: ha_lost_since_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: ha_lost_applied
+    type: bool
+    restore_value: no
+    initial_value: 'false'
   # Serial/login payload assigned to logical rectifier slots 1..4.
   - id: rectifier_serial
     type: uint8_t[32]
@@ -578,6 +698,149 @@ canbus:
               ESP_LOGW("cansniff", "%s", buf);
 
 interval:
+  # Follow YamBMS: the charge loop (see follow_* substitutions).
+  - interval: 2s
+    then:
+      - lambda: |-
+          static std::string last_status;
+          auto publish_status = [&](const std::string &s) {
+            if (s != last_status) { last_status = s; id(follow_status).publish_state(s); }
+          };
+          if (!id(follow_enabled).state) {
+            id(follow_brake) = 0;
+            id(follow_vtrim) = 0.0f;
+            publish_status("Manual (Follow YamBMS is off)");
+            return;
+          }
+          const uint32_t now = millis();
+          const bool ever = id(yb_last_ms) != 0;
+          // Signed difference: yb_last_ms is millis() | 1, so it can be 1 ms ahead
+          // of a millis() read in the same millisecond. Unsigned, that wrapped to
+          // ~4294967 s and forced one FALLBACK cycle (seen 2026-11-08 22:21:54).
+          const int32_t age_raw = (int32_t) (now - id(yb_last_ms));
+          const uint32_t age_ms = (ever && age_raw > 0) ? (uint32_t) age_raw : 0;
+          const float cvl = id(yb_cvl).state, ccl = id(yb_ccl).state;
+          const float ibatt = id(yb_ibatt).state, maxc = id(yb_maxcell).state;
+          const bool allowed = id(yb_allowed).has_state() && id(yb_allowed).state;
+          const bool fresh = ever && age_ms < ${follow_link_timeout_s} * 1000UL &&
+                             !isnan(cvl) && !isnan(ccl) && !isnan(ibatt) && !isnan(maxc);
+          if (ever && age_ms >= ${follow_hold_s} * 1000UL && age_ms < ${follow_link_timeout_s} * 1000UL) {
+            char hb[96];
+            snprintf(hb, sizeof(hb), "HOLD %.1f V / %.1f A: no YamBMS data for %u s (float after ${follow_link_timeout_s} s)",
+                     id(eltek_voltage).state, id(shelf_current_limit).state, (unsigned) (age_ms / 1000));
+            publish_status(hb);
+            return;
+          }
+          float out = id(shelf_output_current_s).state;
+          if (isnan(out)) out = 0.0f;
+          float cap = std::min(id(follow_max_current).state, id(follow_schedule_cap).state);
+          const float avail = id(available_shelf_current_s).state;
+          if (!isnan(avail) && avail > 1.0f) cap = std::min(cap, avail);
+          float want_v, want_i;
+          char buf[176];
+          if (fresh) {
+            int lvl = id(follow_brake);
+            if (maxc >= id(follow_brake_hard).state) lvl = 2;
+            else if (maxc >= id(follow_brake_soft).state) lvl = std::max(lvl, 1);
+            else if (maxc <= id(follow_brake_release).state) lvl = 0;
+            id(follow_brake) = lvl;
+            const float target = (!allowed || lvl == 2) ? 0.0f
+                               : (lvl == 1 ? std::min(ccl, id(follow_balance_current).state) : ccl);
+            // Voltage trim. The current brake alone cannot stop a high cell at
+            // the top of charge: a full pack takes only a trickle anyway, and the
+            // voltage (plus a high-running unit's ~+0.2 V offset) keeps pushing it - a pack
+            // reached 3.548 V at "brake SOFT, 0.5 A" in testing. So the setpoint
+            // is also walked down while max cell >= soft, held between release and
+            // soft, and walked back to CVL once max cell <= release. The rates are
+            // per 2 s cycle; Follow Brake Max Trim = 0 disables this.
+            const float max_trim = id(follow_brake_max_trim).state;
+            float trim = id(follow_vtrim);
+            if (isnan(max_trim) || max_trim <= 0.0f) trim = 0.0f;
+            else {
+              if (maxc >= id(follow_brake_hard).state) trim -= ${follow_trim_down_hard};
+              else if (maxc >= id(follow_brake_soft).state) trim -= ${follow_trim_down};
+              else if (maxc <= id(follow_brake_release).state) trim += ${follow_trim_up};
+              trim = std::min(std::max(trim, -max_trim), 0.0f);
+            }
+            id(follow_vtrim) = trim;
+            want_v = roundf(std::min(std::max(cvl + trim, ${follow_v_min}f), ${follow_v_max}f) * 10.0f) / 10.0f;
+            const float err = target - ibatt;
+            const float gain = err < -${follow_overshoot_a}f ? ${follow_gain_down}f : ${follow_gain}f;
+            want_i = out + gain * err;
+            want_i = roundf(std::min(std::max(want_i, 0.1f), cap) * 10.0f) / 10.0f;
+            if (trim <= -0.05f)
+              snprintf(buf, sizeof(buf), "%s | CVL %.1f V trim %.2f -> %.1f V | CCL %.0f A | target %.0f A | brake %s | max cell %.3f",
+                       allowed ? "Following" : "Following (charge not allowed)", cvl, trim, want_v, ccl, target,
+                       lvl == 0 ? "off" : (lvl == 1 ? "SOFT" : "HARD"), maxc);
+            else
+              snprintf(buf, sizeof(buf), "%s | CVL %.1f V | CCL %.0f A | target %.0f A | brake %s | max cell %.3f",
+                       allowed ? "Following" : "Following (charge not allowed)", cvl, ccl, target,
+                       lvl == 0 ? "off" : (lvl == 1 ? "SOFT" : "HARD"), maxc);
+          } else {
+            id(follow_vtrim) = 0.0f;
+            want_v = ${ha_lost_voltage};
+            want_i = roundf(std::min(${follow_fallback_current}f, cap) * 10.0f) / 10.0f;
+            if (ever)
+              snprintf(buf, sizeof(buf), "FALLBACK float %.1f V, <= %.1f A: no YamBMS data for %u s",
+                       want_v, want_i, (unsigned) (age_ms / 1000));
+            else
+              snprintf(buf, sizeof(buf), "FALLBACK float %.1f V, <= %.1f A: no YamBMS data yet",
+                       want_v, want_i);
+          }
+          publish_status(buf);
+          const float cur_v = id(eltek_voltage).state, cur_i = id(shelf_current_limit).state;
+          if (isnan(cur_v) || fabsf(cur_v - want_v) >= 0.05f) {
+            auto call = id(eltek_voltage).make_call();
+            call.set_value(want_v);
+            call.perform();
+          }
+          if (isnan(cur_i) || fabsf(cur_i - want_i) >= 0.3f ||
+              (want_i < cur_i && id(follow_brake) > 0 && cur_i - want_i >= 0.1f)) {
+            auto call = id(shelf_current_limit).make_call();
+            call.set_value(want_i);
+            call.perform();
+          }
+  # HA-loss watchdog: with no API client for ha_lost_after_s, fall back to a
+  # float-level setpoint so an absorption voltage is never held unsupervised.
+  - interval: 10s
+    then:
+      - lambda: |-
+          // While following YamBMS the local loop owns the setpoints and has its
+          // own link-loss fallback; this watchdog only guards manual mode.
+          if (id(follow_enabled).state) {
+            id(ha_lost_since_ms) = 0;
+            id(ha_lost_applied) = false;
+            return;
+          }
+          const bool connected = api::global_api_server != nullptr &&
+                                 api::global_api_server->is_connected();
+          if (connected) {
+            if (id(ha_lost_applied))
+              ESP_LOGI("ha_watchdog", "Home Assistant is back; setpoints are its again");
+            id(ha_lost_since_ms) = 0;
+            id(ha_lost_applied) = false;
+            return;
+          }
+          const uint32_t now = millis();
+          if (id(ha_lost_since_ms) == 0) id(ha_lost_since_ms) = now | 1u;
+          if (id(ha_lost_applied) ||
+              now - id(ha_lost_since_ms) < ${ha_lost_after_s} * 1000UL) return;
+          const float v_safe = ${ha_lost_voltage};
+          const float i_safe = ${ha_lost_current};
+          if (isnan(id(eltek_voltage).state) || id(eltek_voltage).state > v_safe) {
+            auto call = id(eltek_voltage).make_call();
+            call.set_value(v_safe);
+            call.perform();
+          }
+          if (isnan(id(shelf_current_limit).state) || id(shelf_current_limit).state > i_safe) {
+            auto call = id(shelf_current_limit).make_call();
+            call.set_value(i_safe);
+            call.perform();
+          }
+          ESP_LOGW("ha_watchdog", "No Home Assistant for %u s: setpoint now %.1f V, "
+                   "shelf limit %.1f A", (unsigned) ${ha_lost_after_s},
+                   id(eltek_voltage).state, id(shelf_current_limit).state);
+          id(ha_lost_applied) = true;
   # Keep every discovered rectifier logged in. Login expires after roughly
   # 12.8 seconds, so five seconds leaves ample margin.
   - interval: 5s
@@ -990,15 +1253,64 @@ interval:
           }
           if (any_known) unit_max = weakest;
           if (share > unit_max) share = unit_max;
+          // The broadcast reaches every online unit, walking-in ones included, so
+          // the real ceiling is share x active. Bound that by the AC feed. During
+          // make-before-break at a high request this trims the incumbents early;
+          // a battery covers the few seconds until the newcomer carries.
+          if (active > 0 && share * active > ${shelf_aggregate_max}f)
+            share = ${shelf_aggregate_max}f / active;
           if (split > 0 && share < 0.1f) share = 0.1f;
           id(allocated_current_per_rectifier) = share;
-          // The command is broadcast to every online rectifier, including one
-          // still walking in. Report the aggregate commanded ceiling honestly;
-          // during make-before-break this can exceed the steady-state request.
+          // Report the aggregate commanded ceiling honestly; during
+          // make-before-break it can exceed the steady-state request, but never
+          // shelf_aggregate_max.
           id(effective_shelf_current_limit) = share * active;
 
           float volts = id(eltek_voltage).state;
           if (isnan(volts)) volts = 48.0f;
+
+          // Per-serial output offset correction (rect_v_offsets). Uses the
+          // smallest offset among running units: paralleled units settle at
+          // the lowest one's real voltage, so this never pushes the bus below
+          // the requested figure. Units with no entry (or adopted, serial
+          // unknown) count as 0.
+          {
+            struct VOff { const char *serial; float v; };
+            static const VOff VOFFS[] = { ${rect_v_offsets} };
+            // Configured offset per slot, for every discovered unit (shown on
+            // the per-slot "Voltage Offset" sensors).
+            for (int s = 0; s < 4; s++) {
+              float o = 0.0f;
+              if (id(rectifier_valid)[s] && !id(rectifier_adopted)[s]) {
+                const uint8_t *b = &id(rectifier_serial)[s * 8];
+                char sn[13];
+                snprintf(sn, sizeof(sn), "%02X%02X%02X%02X%02X%02X",
+                         b[0], b[1], b[2], b[3], b[4], b[5]);
+                for (const auto &e : VOFFS)
+                  if (strcmp(e.serial, sn) == 0) { o = e.v; break; }
+              }
+              if (o > 0.5f) o = 0.5f;
+              if (o < -0.5f) o = -0.5f;
+              id(rect_voff_slot)[s] = o;
+            }
+            float voff = 0.0f;
+            if (id(rect_offset_enabled).state) {
+              bool any = false;
+              for (int s = 0; s < 4; s++) {
+                if (!online[s]) continue;
+                const float o = id(rect_voff_slot)[s];
+                if (!any || o < voff) voff = o;
+                any = true;
+              }
+            }
+            if (fabsf(voff - id(rect_voff_applied)) > 0.001f)
+              ESP_LOGI("eltek", "offset correction %.2f -> %.2f V", id(rect_voff_applied), voff);
+            id(rect_voff_applied) = voff;
+            volts -= voff;
+            if (volts < ${voltage_min}f) volts = ${voltage_min}f;
+            if (volts > ${voltage_max}f) volts = ${voltage_max}f;
+            id(rect_tx_volts) = volts;
+          }
           const uint16_t i10 = (uint16_t) lroundf(share * 10.0f);
           const uint16_t u100 = (uint16_t) lroundf(volts * 100.0f);
           // Over-voltage protection, sent with every setpoint. Pack-specific,
@@ -1229,6 +1541,101 @@ script:
           call.perform();
 
 number:
+  # --- Follow YamBMS settings (restored across reboots) ---
+  - platform: template
+    name: "Follow Max Current"
+    id: follow_max_current
+    unit_of_measurement: "A"
+    icon: mdi:current-dc
+    entity_category: config
+    mode: box
+    restore_value: true
+    initial_value: 25.0
+    min_value: 0.1
+    max_value: 166.8
+    step: 0.1
+    optimistic: true
+  - platform: template
+    name: "Follow Schedule Cap"
+    id: follow_schedule_cap
+    unit_of_measurement: "A"
+    icon: mdi:clock-time-two-outline
+    entity_category: config
+    mode: box
+    restore_value: true
+    initial_value: 166.8
+    min_value: 0.1
+    max_value: 166.8
+    step: 0.1
+    optimistic: true
+  - platform: template
+    name: "Follow Brake Soft Voltage"
+    id: follow_brake_soft
+    unit_of_measurement: "V"
+    icon: mdi:car-brake-low-pressure
+    entity_category: config
+    mode: box
+    restore_value: true
+    initial_value: 3.5
+    min_value: 3.4
+    max_value: 3.6
+    step: 0.005
+    optimistic: true
+  - platform: template
+    name: "Follow Brake Hard Voltage"
+    id: follow_brake_hard
+    unit_of_measurement: "V"
+    icon: mdi:car-brake-alert
+    entity_category: config
+    mode: box
+    restore_value: true
+    initial_value: 3.55
+    min_value: 3.4
+    max_value: 3.6
+    step: 0.005
+    optimistic: true
+  - platform: template
+    name: "Follow Brake Release Voltage"
+    id: follow_brake_release
+    unit_of_measurement: "V"
+    icon: mdi:car-brake-parking
+    entity_category: config
+    mode: box
+    restore_value: true
+    initial_value: 3.45
+    min_value: 3.3
+    max_value: 3.55
+    step: 0.005
+    optimistic: true
+  - platform: template
+    name: "Follow Balance Current"
+    id: follow_balance_current
+    unit_of_measurement: "A"
+    icon: mdi:scale-balance
+    entity_category: config
+    mode: box
+    restore_value: true
+    initial_value: 2.0
+    min_value: 0.5
+    max_value: 20.0
+    step: 0.5
+    optimistic: true
+  # How far below CVL the high-cell voltage trim may take the setpoint. 0 = off
+  # (current-only brake, the behaviour before 2026-11-10).
+  - platform: template
+    name: "Follow Brake Max Trim"
+    id: follow_brake_max_trim
+    unit_of_measurement: "V"
+    icon: mdi:arrow-collapse-down
+    entity_category: config
+    mode: box
+    restore_value: true
+    initial_value: 1.6
+    min_value: 0.0
+    max_value: 4.0
+    step: 0.1
+    optimistic: true
+
   - platform: template
     name: "Voltage Setpoint"
     id: eltek_voltage
@@ -1513,6 +1920,147 @@ number:
     optimistic: true
 
 sensor:
+  # --- Follow YamBMS: values received from YamBMS ---
+  - platform: packet_transport
+    transport_id: yambms_link
+    provider: ${yambms_provider}
+    remote_id: yambmsyambms1_requested_charge_voltage
+    id: yb_cvl
+    internal: true
+    on_value:
+      - lambda: id(yb_last_ms) = millis() | 1u;
+  - platform: packet_transport
+    transport_id: yambms_link
+    provider: ${yambms_provider}
+    remote_id: yambmsyambms1_requested_charge_current
+    id: yb_ccl
+    internal: true
+    on_value:
+      - lambda: id(yb_last_ms) = millis() | 1u;
+  - platform: packet_transport
+    transport_id: yambms_link
+    provider: ${yambms_provider}
+    remote_id: yambmsyambms1_current
+    id: yb_ibatt
+    internal: true
+    on_value:
+      - lambda: id(yb_last_ms) = millis() | 1u;
+  - platform: packet_transport
+    transport_id: yambms_link
+    provider: ${yambms_provider}
+    remote_id: yambmsyambms1_max_cell_voltage
+    id: yb_maxcell
+    internal: true
+    on_value:
+      - lambda: id(yb_last_ms) = millis() | 1u;
+  - platform: packet_transport
+    transport_id: yambms_link
+    provider: ${yambms_provider}
+    remote_id: yambmsyambms1_total_voltage
+    id: yb_vpack
+    internal: true
+    on_value:
+      - lambda: id(yb_last_ms) = millis() | 1u;
+  - platform: template
+    name: "Follow Brake Level"
+    id: follow_brake_level_s
+    icon: mdi:car-brake-abs
+    accuracy_decimals: 0
+    update_interval: 2s
+    lambda: return id(follow_brake);
+  - platform: template
+    name: "Follow Brake Voltage Trim"
+    id: follow_vtrim_s
+    icon: mdi:arrow-collapse-down
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 2
+    update_interval: 10s
+    lambda: return id(follow_vtrim);
+  - platform: template
+    name: "Rectifier Offset Correction Applied"
+    id: rect_voff_s
+    icon: mdi:tune-vertical-variant
+    entity_category: diagnostic
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 2
+    update_interval: 10s
+    lambda: return id(rect_voff_applied);
+  - platform: template
+    name: "Rectifier Broadcast Voltage"
+    id: rect_tx_volts_s
+    icon: mdi:broadcast
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 2
+    update_interval: 10s
+    filters:
+      - delta: 0.005
+    lambda: return id(rect_tx_volts);
+  - platform: template
+    name: "Rectifier 1 Voltage Offset"
+    id: rect_1_voff_s
+    icon: mdi:tune-vertical-variant
+    entity_category: diagnostic
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 2
+    update_interval: 30s
+    lambda: return id(rect_voff_slot)[0];
+  - platform: template
+    name: "Rectifier 2 Voltage Offset"
+    id: rect_2_voff_s
+    icon: mdi:tune-vertical-variant
+    entity_category: diagnostic
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 2
+    update_interval: 30s
+    lambda: return id(rect_voff_slot)[1];
+  - platform: template
+    name: "Rectifier 3 Voltage Offset"
+    id: rect_3_voff_s
+    icon: mdi:tune-vertical-variant
+    entity_category: diagnostic
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 2
+    update_interval: 30s
+    lambda: return id(rect_voff_slot)[2];
+  - platform: template
+    name: "Rectifier 4 Voltage Offset"
+    id: rect_4_voff_s
+    icon: mdi:tune-vertical-variant
+    entity_category: diagnostic
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 2
+    update_interval: 30s
+    lambda: return id(rect_voff_slot)[3];
+  - platform: template
+    name: "Follow Link Age"
+    icon: mdi:timer-sand
+    unit_of_measurement: "s"
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    update_interval: 5s
+    lambda: |-
+      if (id(yb_last_ms) == 0) return NAN;
+      const int32_t age = (int32_t) (millis() - id(yb_last_ms));
+      return age > 0 ? age / 1000.0f : 0.0f;
+    filters:
+      - or:
+          - delta: 5
+          - throttle: 300s
+
   - platform: template
     name: "Active Rectifiers"
     accuracy_decimals: 0
@@ -1527,6 +2075,7 @@ sensor:
 
   - platform: template
     name: "Available Shelf Current"
+    id: available_shelf_current_s
     device_class: current
     state_class: measurement
     unit_of_measurement: "A"
@@ -1643,6 +2192,7 @@ sensor:
 
   - platform: template
     name: "Shelf Output Current"
+    id: shelf_output_current_s
     device_class: current
     state_class: measurement
     unit_of_measurement: "A"
@@ -1869,6 +2419,15 @@ sensor:
       return id(rectifier_was_online)[3] ? id(rectifier_temp_outlet)[3] : NAN;
 
 binary_sensor:
+  - platform: packet_transport
+    transport_id: yambms_link
+    provider: ${yambms_provider}
+    remote_id: yambmsyambms1_charging_allowed
+    id: yb_allowed
+    internal: true
+    on_state:
+      - lambda: id(yb_last_ms) = millis() | 1u;
+
   - platform: template
     name: "Rectifier 1 Parked"
     icon: mdi:sleep
@@ -1899,6 +2458,12 @@ binary_sensor:
     lambda: return id(rectifier_was_online)[3];
 
 text_sensor:
+  - platform: template
+    name: "Follow Status"
+    id: follow_status
+    icon: mdi:information-outline
+    update_interval: never
+
   - platform: wifi_info
     ip_address:
       name: "ESP IP Address"
@@ -2183,6 +2748,16 @@ text_sensor:
       }
 
 switch:
+  # ON: this controller sets the shelf voltage and current from YamBMS itself
+  # (no Home Assistant needed). OFF: manual - setpoints are left alone. The
+  # first boot defaults OFF; the choice is kept across reboots and OTA updates.
+  - platform: template
+    name: "Follow YamBMS"
+    id: follow_enabled
+    icon: mdi:battery-sync
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+
   # Observe mode: mute EVERY transmission - allocator broadcast, login refresh,
   # discovery login, fault queries and the default-voltage write - so this
   # controller can sit on a bus that another master (a Smartpack controller) is
@@ -2225,6 +2800,14 @@ switch:
     icon: mdi:leaf
     optimistic: true
     restore_mode: RESTORE_DEFAULT_OFF
+
+  # Per-serial output offset correction (rect_v_offsets substitution).
+  - platform: template
+    name: "Rectifier Offset Correction"
+    id: rect_offset_enabled
+    icon: mdi:tune-vertical-variant
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
 
   # Keep one more rectifier running than strictly needed.
   - platform: template
