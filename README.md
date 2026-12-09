@@ -1,25 +1,59 @@
-# Eltek Flatpack2 multi-rectifier controller
+# Eltek Flatpack2 shelf controller for ESPHome
 
-An ESPHome controller and reverse-engineered CAN reference for operating up to
-four Eltek Flatpack2 rectifiers in one shelf. The tested hardware is the
-**Flatpack2 48/2000 HE** with an M5Stack Atom Lite and isolated ATOMIC CANBus
-Base.
+Use surplus Eltek Flatpack2 telecom rectifiers as a BMS-directed charger for a
+48 V LiFePO4 bank.
 
-This release covers two distinct uses:
+An ESP32 on the shelf's CAN bus runs up to four Flatpack2 48/2000 HE rectifiers
+as one charger. With the optional **Follow YamBMS** mode, it takes its charge
+voltage and current from a [YamBMS](https://github.com/Sleeper85/esphome-yambms)
+node and runs the charge loop itself, so charging keeps working when Home
+Assistant is down. It has been the main charger on a four-rectifier, 48 V
+LiFePO4 installation since November 2026.
 
-- **ESPHome / Home Assistant:** discovery, login, telemetry, shelf-wide voltage
-  and current control, capability-aware current allocation, fault decoding,
-  efficiency parking, redundancy, and make-before-break duty rotation, plus an
-  optional local charge loop that follows a YamBMS battery-management node.
-- **Other controllers:** a wire-level description of the observed 125 kbit/s
-  extended-ID protocol, including discovery, enumeration, broadcast setpoints,
-  parking, acknowledgements, telemetry, and fail-safe timing.
+## What it does
+
+- **Charges to the BMS's targets.** Shelf voltage follows the requested charge
+  voltage, and the current limit closes on *battery* current, so the bank gets
+  the requested current while the shelf also carries the loads.
+- **Protects high cells.** A soft/hard brake on the highest cell of any pack cuts
+  charge current, then walks the voltage down if a cell keeps rising.
+- **Fails safe.** If YamBMS goes quiet the shelf holds its setpoints, then drops
+  to a float voltage at a low current. If the controller itself stops, the
+  rectifiers fall back to a voltage you program into them.
+- **Manages the shelf.** Discovery by serial, login and enumeration,
+  capability-aware current sharing, fault decoding, efficiency parking,
+  redundancy, and make-before-break duty rotation by runtime.
+- **Corrects per-unit voltage error.** Individual rectifiers regulate up to
+  0.2 V high; an offset table keyed by serial trims the shared setpoint.
+- **Caps total current** at a figure sized to your AC feed.
+- **Integrates with Home Assistant** through ESPHome: per-rectifier telemetry,
+  shelf controls, an example dashboard card and a runtime ledger.
+
+No Smartpack controller is needed. The hardware is an M5Stack Atom Lite with
+the isolated ATOMIC CANBus Base.
+
+For people building their own controller, [docs/PROTOCOL.md](docs/PROTOCOL.md)
+describes the observed 125 kbit/s extended-ID protocol: discovery, enumeration,
+broadcast setpoints, parking, acknowledgements, telemetry and fail-safe timing.
 
 > [!CAUTION]
 > Rectifiers contain lethal mains voltage and can deliver destructive DC fault
 > current. The voltage values in this repository are examples for one 48 V
 > installation, not safe defaults for another battery. Use correct fusing,
 > conductors, enclosure, isolation, pre-charge, and battery-specific limits.
+
+## How it fits together
+
+```
+YamBMS node ──encrypted UDP──► M5Stack controller ──CAN──► Flatpack2 shelf ──► 48 V bank
+ (CVL, CCL, battery current,      (charge loop,              (up to 4 units)
+  max cell, charge allowed)        brake, fallbacks)
+                                        │
+                                        └── ESPHome API ──► Home Assistant (optional)
+```
+
+Without YamBMS, the controller works as a charger whose voltage and current you
+set from Home Assistant.
 
 ## Start here
 
@@ -30,10 +64,7 @@ This release covers two distinct uses:
    own values.
 4. Compile before connecting the CAN interface to a live shelf.
 5. Commission in **Observe Mode** first, then enable transmission deliberately.
-
-Developers implementing a controller outside ESPHome should begin with
-[CAN protocol and shelf behavior](docs/PROTOCOL.md). To have the shelf charge
-from a YamBMS node's targets, read [Follow YamBMS](docs/FOLLOW-YAMBMS.md).
+6. To charge from YamBMS, follow [Follow YamBMS](docs/FOLLOW-YAMBMS.md).
 
 ## Repository contents
 
@@ -51,9 +82,9 @@ from a YamBMS node's targets, read [Follow YamBMS](docs/FOLLOW-YAMBMS.md).
 ## Verified scope
 
 Bench work began 2026-08-28/29 with two units and was extended on 2026-09-20
-with a third. The tested rectifiers all identified as Flatpack2 48/2000 HE; the
-three examples were built in 2013, 2014, and 2019. Behavior may differ on other
-models or firmware.
+with a third. Since November 2026 four units have charged a 48 V LiFePO4 bank
+under Follow YamBMS. All tested rectifiers identified as Flatpack2 48/2000 HE,
+built between 2013 and 2019. Behavior may differ on other models or firmware.
 
 Verified results include:
 
@@ -73,6 +104,11 @@ Verified results include:
   zero-active interval and observed output voltage of 53.91–54.10 V.
 - Three-unit transitions among 1 running / 2 parked, 3 running, and redundant
   2 running / 1 parked states.
+- Follow YamBMS on a live bank: settling to the requested battery current, soft
+  and hard brakes, link loss and recovery, and Home Assistant restarts. See
+  [Follow YamBMS](docs/FOLLOW-YAMBMS.md#verified-live).
+- All six pairs of four units sharing current within 0.5 A with offset
+  correction on.
 
 ## Important limits
 
